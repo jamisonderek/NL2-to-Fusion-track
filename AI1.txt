@@ -1,0 +1,492 @@
+#
+# === Generated from Grok (xAI) with prompting by CodeAllNight
+#
+
+import adsk.core, adsk.fusion, traceback
+import io
+import os
+
+# ===================== USER SETTINGS =====================
+CHUNK_SIZE = 100
+USE_SMOOTH = True
+
+# Scaling
+SCALE_MULT = 30.0
+SCALE_DIV1 = 9.0
+SCALE_DIV2 = 1000.0
+
+# Required files (case-insensitive)
+REQUIRED_FILES = ['center.csv', 'left.csv', 'right.csv', 'bottom.csv']
+COMPONENT_NAME = 'MyTrack'
+
+# Profile dimensions (mm) — converted to cm internally
+PROFILE_WIDTH_MM   = 15.0
+PROFILE_DROP_MM    = 6.0
+PROFILE_HEIGHT_MM  = 8.0
+
+# ---------- Debug / skip flags ----------
+STOP_BEFORE_PROFILE = False   # First run: True
+START_AT_PROFILE    = True    # Debug runs: True
+# Final full run: both False
+# ========================================================
+
+def mm_to_cm(mm):
+    return mm / 10.0
+
+def load_points(filepath):
+    points = []
+    with io.open(filepath, 'r', encoding='utf-8-sig') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            parts = [p.strip() for p in line.split(',')]
+            if len(parts) >= 3:
+                try:
+                    x = float(parts[0])
+                    y = float(parts[1])
+                    z = float(parts[2])
+                    x = (((x * SCALE_MULT) / SCALE_DIV1) / SCALE_DIV2)
+                    y = (((y * SCALE_MULT) / SCALE_DIV1) / SCALE_DIV2)
+                    z = (((z * SCALE_MULT) / SCALE_DIV1) / SCALE_DIV2)
+                    points.append(adsk.core.Point3D.create(x, y, z))
+                except:
+                    continue
+    return points
+
+
+def create_chunked_splines(points, sketch_name, component, progress, app):
+    if len(points) < 2:
+        return None
+    sketch = component.sketches.add(component.xYConstructionPlane)
+    sketch.name = sketch_name
+    previous_spline = None
+    start_idx = 0
+    total = len(points)
+    spline_count = 0
+    while start_idx < total - 1:
+        adsk.doEvents()
+        if progress.wasCancelled:
+            return sketch
+        end_idx = min(start_idx + CHUNK_SIZE, total)
+        chunk = points[start_idx:end_idx]
+        if len(chunk) < 2:
+            break
+        if previous_spline is not None and len(chunk) > 0:
+            last_pt = previous_spline.endSketchPoint.geometry
+            chunk[0] = adsk.core.Point3D.create(last_pt.x, last_pt.y, last_pt.z)
+        if len(chunk) < 2:
+            break
+        coll = adsk.core.ObjectCollection.create()
+        for pt in chunk:
+            coll.add(pt)
+        current = sketch.sketchCurves.sketchFittedSplines.add(coll)
+        spline_count += 1
+        progress.message = (f'{sketch_name}\nSpline {spline_count}  |  '
+                            f'Points {min(end_idx, total)} / {total}')
+        app.activeViewport.fit()
+        adsk.doEvents()
+        if previous_spline is not None:
+            try:
+                constraints = sketch.geometricConstraints
+                constraints.addCoincident(previous_spline.endSketchPoint, current.startSketchPoint)
+            except:
+                pass
+            try:
+                if USE_SMOOTH:
+                    constraints.addSmooth(previous_spline, current)
+                else:
+                    constraints.addTangent(previous_spline, current)
+            except:
+                pass
+        previous_spline = current
+        if end_idx >= total:
+            break
+        start_idx = end_idx - 1
+    return sketch
+
+
+def get_section_sketch_points(sketch, section_indices):
+    fit_points = []
+    for spline in sketch.sketchCurves.sketchFittedSplines:
+        for i in range(spline.fitPoints.count):
+            fit_points.append(spline.fitPoints.item(i))
+    result = []
+    for idx in section_indices:
+        if idx < len(fit_points):
+            result.append(fit_points[idx])
+        else:
+            result.append(None)
+    return result
+
+
+def find_track_component(design):
+    for occ in design.rootComponent.allOccurrences:
+        if occ.component.name == COMPONENT_NAME:
+            return occ.component
+    return None
+
+
+def create_profile_sketch(plane, center_sk_pt, left_sk_pt, bottom_sk_pt, component,
+                          width_cm, drop_cm, height_cm):
+    sketch = component.sketches.add(plane)
+    sketch.name = plane.name + '_Profile'
+
+    center_proj = sketch.project(center_sk_pt)[0]
+    left_proj   = sketch.project(left_sk_pt)[0]
+    bottom_proj = sketch.project(bottom_sk_pt)[0]
+
+    c = center_proj.geometry
+    b = bottom_proj.geometry
+
+    lines = sketch.sketchCurves.sketchLines
+    drop_line = lines.addByTwoPoints(center_proj, bottom_proj)
+    drop_line.isConstruction = True
+
+    dx = b.x - c.x
+    dy = b.y - c.y
+    length = max((dx*dx + dy*dy) ** 0.5, 1e-6)
+    ux, uy = dx / length, dy / length
+    px, py = -uy, ux
+    half_w = width_cm / 2.0
+
+    drop_pt = adsk.core.Point3D.create(c.x + ux * drop_cm, c.y + uy * drop_cm, c.z)
+    drop_sk = sketch.sketchPoints.add(drop_pt)
+
+    top_left  = adsk.core.Point3D.create(drop_pt.x + px * half_w, drop_pt.y + py * half_w, drop_pt.z)
+    top_right = adsk.core.Point3D.create(drop_pt.x - px * half_w, drop_pt.y - py * half_w, drop_pt.z)
+    bot_left  = adsk.core.Point3D.create(top_left.x + ux * height_cm, top_left.y + uy * height_cm, top_left.z)
+    bot_right = adsk.core.Point3D.create(top_right.x + ux * height_cm, top_right.y + uy * height_cm, top_right.z)
+
+    top_edge   = lines.addByTwoPoints(top_left, top_right)
+    right_edge = lines.addByTwoPoints(top_right, bot_right)
+    bot_edge   = lines.addByTwoPoints(bot_right, bot_left)
+    left_edge  = lines.addByTwoPoints(bot_left, top_left)
+
+    to_left = lines.addByTwoPoints(center_proj, left_proj)
+    to_left.isConstruction = True
+
+    constraints = sketch.geometricConstraints
+    constraints.addParallel(top_edge, bot_edge)
+    constraints.addPerpendicular(top_edge, drop_line)
+    constraints.addPerpendicular(left_edge, top_edge)
+    constraints.addPerpendicular(right_edge, top_edge)
+    constraints.addCoincident(top_edge.startSketchPoint, left_edge.endSketchPoint)
+    constraints.addCoincident(top_edge.endSketchPoint, right_edge.startSketchPoint)
+    constraints.addCoincident(bot_edge.startSketchPoint, right_edge.endSketchPoint)
+    constraints.addCoincident(bot_edge.endSketchPoint, left_edge.startSketchPoint)
+    constraints.addCoincident(drop_sk, drop_line)
+    constraints.addMidPoint(drop_sk, top_edge)
+
+    dims = sketch.sketchDimensions
+
+    def try_add_distance(pt1, pt2, text_offset, value_cm):
+        for attempt in range(2):
+            offset = text_offset if attempt == 0 else adsk.core.Point3D.create(
+                text_offset.x + 0.5, text_offset.y + 0.5, text_offset.z)
+            try:
+                dim = dims.addDistanceDimension(
+                    pt1, pt2,
+                    adsk.fusion.DimensionOrientations.AlignedDimensionOrientation,
+                    offset)
+                if dim and dim.parameter:
+                    dim.parameter.value = value_cm
+                    return True
+            except:
+                pass
+        return False
+
+    drop_ok = try_add_distance(
+        center_proj, drop_sk,
+        adsk.core.Point3D.create(c.x + ux * drop_cm * 0.5 + px * 0.4,
+                                 c.y + uy * drop_cm * 0.5 + py * 0.4, c.z),
+        drop_cm)
+    if not drop_ok:
+        lock_pt = adsk.core.Point3D.create(c.x + ux * drop_cm, c.y + uy * drop_cm, c.z)
+        lock_line = lines.addByTwoPoints(center_proj, lock_pt)
+        lock_line.isConstruction = True
+        try:
+            constraints.addCoincident(drop_sk, lock_line.endSketchPoint)
+        except:
+            pass
+        try:
+            constraints.addParallel(lock_line, drop_line)
+        except:
+            pass
+
+    try_add_distance(
+        top_edge.startSketchPoint, top_edge.endSketchPoint,
+        adsk.core.Point3D.create(drop_pt.x - ux * 0.4, drop_pt.y - uy * 0.4, drop_pt.z),
+        width_cm)
+    try_add_distance(
+        left_edge.startSketchPoint, left_edge.endSketchPoint,
+        adsk.core.Point3D.create(top_left.x + px * 0.5, top_left.y + py * 0.5, top_left.z),
+        height_cm)
+
+    return sketch
+
+
+def create_all_profiles(planes, center_sk_pts, left_sk_pts, bottom_sk_pts,
+                        component, width_cm, drop_cm, height_cm, progress):
+    profile_sketches = []
+    for i, plane in enumerate(planes):
+        adsk.doEvents()
+        if progress and progress.wasCancelled:
+            break
+        if i >= len(center_sk_pts) or not center_sk_pts[i] or not left_sk_pts[i] or not bottom_sk_pts[i]:
+            continue
+        try:
+            sk = create_profile_sketch(plane,
+                                       center_sk_pts[i],
+                                       left_sk_pts[i],
+                                       bottom_sk_pts[i],
+                                       component, width_cm, drop_cm, height_cm)
+            profile_sketches.append(sk)
+            if progress:
+                progress.message = f'Profile {i+1} / {len(planes)}'
+        except:
+            pass
+    return profile_sketches
+
+
+def sweep_segment(profile_sketch, center_sketch, bottom_sketch, component):
+    profile = None
+    for prof in profile_sketch.profiles:
+        profile = prof
+        break
+    if not profile:
+        return None
+
+    path_curves = adsk.core.ObjectCollection.create()
+    for spline in center_sketch.sketchCurves.sketchFittedSplines:
+        path_curves.add(spline)
+    if path_curves.count == 0:
+        return None
+    path = component.features.createPath(path_curves, False)
+
+    rail_curves = adsk.core.ObjectCollection.create()
+    for spline in bottom_sketch.sketchCurves.sketchFittedSplines:
+        rail_curves.add(spline)
+    if rail_curves.count == 0:
+        return None
+    guide_rail = component.features.createPath(rail_curves, False)
+
+    sweeps = component.features.sweepFeatures
+    try:
+        sweep_input = sweeps.createInput(profile, path,
+                                         adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
+        sweep_input.guideRail = guide_rail
+        sweep_input.profileScaling = adsk.fusion.SweepProfileScalingOptions.SweepProfileScaleOption
+        return sweeps.add(sweep_input)
+    except:
+        return None
+
+
+def run(context):
+    ui = None
+    try:
+        app = adsk.core.Application.get()
+        ui = app.userInterface
+        product = app.activeProduct
+        design = adsk.fusion.Design.cast(product)
+        title = 'Roller Coaster Track Builder'
+
+        if not design:
+            ui.messageBox('The DESIGN workspace must be active.', title)
+            return
+
+        # ---------- START_AT_PROFILE path ----------
+        if START_AT_PROFILE:
+            trackComp = find_track_component(design)
+            if not trackComp:
+                ui.messageBox('MyTrack component not found.\nRun once with STOP_BEFORE_PROFILE=True first.', title)
+                return
+
+            # Cleanup old profiles and sweeps
+            sketches_to_delete = []
+            for sk in trackComp.sketches:
+                if sk.name.startswith('TrackSection') and '_Profile' in sk.name:
+                    sketches_to_delete.append(sk)
+            for sk in sketches_to_delete:
+                sk.deleteMe()
+
+            sweeps_to_delete = []
+            for sweep in trackComp.features.sweepFeatures:
+                sweeps_to_delete.append(sweep)
+            for sweep in sweeps_to_delete:
+                sweep.deleteMe()
+
+            # Find sketches
+            center_sketch = left_sketch = bottom_sketch = None
+            for sk in trackComp.sketches:
+                if sk.name == 'Center': center_sketch = sk
+                elif sk.name == 'Left': left_sketch = sk
+                elif sk.name == 'Bottom': bottom_sketch = sk
+
+            if not (center_sketch and left_sketch and bottom_sketch):
+                ui.messageBox('Could not find Center/Left/Bottom sketches.', title)
+                return
+
+            def all_fit_points(sketch):
+                pts = []
+                for spline in sketch.sketchCurves.sketchFittedSplines:
+                    for i in range(spline.fitPoints.count):
+                        pts.append(spline.fitPoints.item(i))
+                return pts
+
+            center_pts_all = all_fit_points(center_sketch)
+            left_pts_all   = all_fit_points(left_sketch)
+            bottom_pts_all = all_fit_points(bottom_sketch)
+
+            min_len = min(len(center_pts_all), len(left_pts_all), len(bottom_pts_all))
+            section_indices = list(range(0, min_len, CHUNK_SIZE))
+            if section_indices and section_indices[-1] != min_len - 1:
+                section_indices.append(min_len - 1)
+
+            center_sk_pts = [center_pts_all[i] if i < len(center_pts_all) else None for i in section_indices]
+            left_sk_pts   = [left_pts_all[i]   if i < len(left_pts_all)   else None for i in section_indices]
+            bottom_sk_pts = [bottom_pts_all[i] if i < len(bottom_pts_all) else None for i in section_indices]
+
+            all_planes = [p for p in trackComp.constructionPlanes if p.name.startswith('TrackSection')]
+
+            width_cm  = mm_to_cm(PROFILE_WIDTH_MM)
+            drop_cm   = mm_to_cm(PROFILE_DROP_MM)
+            height_cm = mm_to_cm(PROFILE_HEIGHT_MM)
+
+            progress = ui.createProgressDialog()
+            progress.isCancelButtonShown = True
+            progress.show('Profiles + Sweeps', 'Creating profiles...', 0, len(all_planes))
+
+            profile_sketches = create_all_profiles(all_planes, center_sk_pts, left_sk_pts, bottom_sk_pts,
+                                                   trackComp, width_cm, drop_cm, height_cm, progress)
+
+            sweep_count = 0
+            for i, psk in enumerate(profile_sketches):
+                adsk.doEvents()
+                if progress.wasCancelled:
+                    break
+                progress.message = f'Sweep {i+1} / {len(profile_sketches)}'
+                if sweep_segment(psk, center_sketch, bottom_sketch, trackComp):
+                    sweep_count += 1
+
+            progress.hide()
+            ui.messageBox(f'Done (debug mode).\nProfiles: {len(profile_sketches)}\nSweeps: {sweep_count}', title)
+            return
+
+        # ---------- Normal / full path ----------
+        dlg = ui.createFileDialog()
+        dlg.title = 'Select any CSV from the track folder'
+        dlg.filter = 'Comma Separated Values (*.csv);;All Files (*.*)'
+        if dlg.showOpen() != adsk.core.DialogResults.DialogOK:
+            return
+
+        folder = os.path.dirname(dlg.filename)
+        found = {}
+        for fname in os.listdir(folder):
+            lower = fname.lower()
+            if lower in REQUIRED_FILES:
+                found[lower] = os.path.join(folder, fname)
+
+        missing = [name for name in REQUIRED_FILES if name not in found]
+        if missing:
+            ui.messageBox('Missing required file(s):\n\n' + '\n'.join(missing), title)
+            return
+
+        center_pts = load_points(found['center.csv'])
+        left_pts   = load_points(found['left.csv'])
+        right_pts  = load_points(found['right.csv'])
+        bottom_pts = load_points(found['bottom.csv'])
+
+        if min(len(center_pts), len(left_pts), len(right_pts), len(bottom_pts)) < 2:
+            ui.messageBox('Not enough valid points.', title)
+            return
+
+        root = design.rootComponent
+        transform = adsk.core.Matrix3D.create()
+        occurrence = root.occurrences.addNewComponent(transform)
+        trackComp = occurrence.component
+        trackComp.name = COMPONENT_NAME
+
+        progress = ui.createProgressDialog()
+        progress.isCancelButtonShown = True
+        progress.show('Building Track', 'Creating component...', 0, 100)
+
+        center_sketch = create_chunked_splines(center_pts, 'Center', trackComp, progress, app)
+        left_sketch   = create_chunked_splines(left_pts,   'Left',   trackComp, progress, app)
+        right_sketch  = create_chunked_splines(right_pts,  'Right',  trackComp, progress, app)
+        bottom_sketch = create_chunked_splines(bottom_pts, 'Bottom', trackComp, progress, app)
+
+        min_len = min(len(left_pts), len(right_pts), len(bottom_pts))
+        section_indices = list(range(0, min_len, CHUNK_SIZE))
+        if section_indices[-1] != min_len - 1:
+            section_indices.append(min_len - 1)
+
+        left_sk_pts   = get_section_sketch_points(left_sketch, section_indices)
+        right_sk_pts  = get_section_sketch_points(right_sketch, section_indices)
+        bottom_sk_pts = get_section_sketch_points(bottom_sketch, section_indices)
+        center_sk_pts = get_section_sketch_points(center_sketch, section_indices)
+
+        planes = trackComp.constructionPlanes
+        progress.show('Building Track', 'Creating section planes...', 0, len(section_indices))
+
+        created_planes = []
+        created_count = 0
+        for i in range(len(section_indices)):
+            adsk.doEvents()
+            if progress.wasCancelled:
+                break
+            sk_left   = left_sk_pts[i]
+            sk_right  = right_sk_pts[i]
+            sk_bottom = bottom_sk_pts[i]
+            if not (sk_left and sk_right and sk_bottom):
+                continue
+            try:
+                planeInput = planes.createInput()
+                planeInput.setByThreePoints(sk_left, sk_right, sk_bottom)
+                plane = planes.add(planeInput)
+                plane.name = f'TrackSection{created_count + 1}'
+                created_planes.append(plane)
+                created_count += 1
+                progress.progressValue = i + 1
+                progress.message = f'Created {plane.name}'
+                app.activeViewport.fit()
+            except:
+                pass
+            adsk.doEvents()
+
+        progress.hide()
+
+        if STOP_BEFORE_PROFILE:
+            ui.messageBox(
+                f'Stopped before profile.\n\n'
+                f'Created component "{COMPONENT_NAME}" with 4 splines and {created_count} planes.\n'
+                f'Save the file, then set START_AT_PROFILE=True to debug.',
+                title)
+            return
+
+        # Profiles + segmented sweeps
+        width_cm  = mm_to_cm(PROFILE_WIDTH_MM)
+        drop_cm   = mm_to_cm(PROFILE_DROP_MM)
+        height_cm = mm_to_cm(PROFILE_HEIGHT_MM)
+
+        progress.show('Profiles + Sweeps', 'Creating profiles...', 0, len(created_planes))
+        profile_sketches = create_all_profiles(created_planes, center_sk_pts, left_sk_pts, bottom_sk_pts,
+                                               trackComp, width_cm, drop_cm, height_cm, progress)
+
+        sweep_count = 0
+        for i, psk in enumerate(profile_sketches):
+            adsk.doEvents()
+            if progress.wasCancelled:
+                break
+            progress.message = f'Sweep {i+1} / {len(profile_sketches)}'
+            if sweep_segment(psk, center_sketch, bottom_sketch, trackComp):
+                sweep_count += 1
+
+        progress.hide()
+        ui.messageBox(
+            f'Done.\nPlanes: {created_count}\nProfiles: {len(profile_sketches)}\nSweeps: {sweep_count}',
+            title)
+
+    except:
+        if ui:
+            ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))

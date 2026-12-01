@@ -1,0 +1,11 @@
+{
+	"autodeskProduct":	"Fusion",
+	"type":	"script",
+	"author":	"CodeAllNight",
+	"description":	{
+		"":	"Reads CSV export from NL2 (if not pro, create LWO and make CSV using https://nl2csv.traincarts.net/) and creates a 3D track."
+	},
+	"supportedOS":	"windows|mac",
+	"iconFilename": "RollerCoasterMaker.svg",
+	"version": "1.2"
+}

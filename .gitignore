@@ -1,0 +1,7 @@
+# Python VirtEnvironments
+.env
+.venv
+env/
+venv/
+
+.vscode/

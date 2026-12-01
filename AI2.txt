@@ -1,0 +1,565 @@
+#
+# === Generated from Grok (xAI) with prompting by CodeAllNight
+#
+
+import adsk.core, adsk.fusion, traceback
+import io
+import os
+
+# parts = [p.strip() for p in a.split(' ') if p]
+# parts[0].isdigit()
+
+
+# ===================== USER SETTINGS =====================
+CHUNK_SIZE = 100
+USE_SMOOTH = True
+
+SCALE_MULT = 30.0
+SCALE_DIV1 = 9.0
+SCALE_DIV2 = 1000.0
+
+REQUIRED_FILES = ['center.csv', 'left.csv', 'right.csv', 'bottom.csv']
+COMPONENT_NAME = 'MyTrack'
+
+PROFILE_WIDTH_MM   = 15.0
+PROFILE_DROP_MM    = 6.0
+PROFILE_HEIGHT_MM  = 8.0
+
+# ---------- Uprights ----------
+START_AT_UPRIGHTS      = True
+UPRIGHTS_PER_SEGMENT   = 5
+UPRIGHT_WIDTH_MM       = 2.0
+UPRIGHT_THICKNESS_MM   = 5.0
+UPRIGHT_HEIGHT_MM      = 8.0
+UPRIGHT_OVERLAP_MM     = 2.0
+RAIL_BOSS_DIAMETER_MM  = 3.0
+
+STOP_BEFORE_PROFILE = False
+START_AT_PROFILE    = False
+# ========================================================
+
+def mm_to_cm(mm):
+    return mm / 10.0
+
+def load_points(filepath):
+    points = []
+    with io.open(filepath, 'r', encoding='utf-8-sig') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            parts = [p.strip() for p in line.split(',')]
+            if len(parts) >= 3:
+                try:
+                    x = float(parts[0])
+                    y = float(parts[1])
+                    z = float(parts[2])
+                    x = (((x * SCALE_MULT) / SCALE_DIV1) / SCALE_DIV2)
+                    y = (((y * SCALE_MULT) / SCALE_DIV1) / SCALE_DIV2)
+                    z = (((z * SCALE_MULT) / SCALE_DIV1) / SCALE_DIV2)
+                    points.append(adsk.core.Point3D.create(x, y, z))
+                except:
+                    continue
+    return points
+
+
+def create_single_spline_sketch(component, points, sketch_name):
+    if len(points) < 2:
+        return None
+    sketch = component.sketches.add(component.xYConstructionPlane)
+    sketch.name = sketch_name
+    coll = adsk.core.ObjectCollection.create()
+    for pt in points:
+        coll.add(pt)
+    sketch.sketchCurves.sketchFittedSplines.add(coll)
+    return sketch
+
+
+def find_track_component(design):
+    for occ in design.rootComponent.allOccurrences:
+        if occ.component.name == COMPONENT_NAME:
+            return occ.component
+    return None
+
+
+def create_profile_sketch(plane, center_sk_pt, left_sk_pt, bottom_sk_pt, component,
+                          width_cm, drop_cm, height_cm, profile_name):
+    sketch = component.sketches.add(plane)
+    sketch.name = profile_name
+
+    center_proj = sketch.project(center_sk_pt)[0]
+    left_proj   = sketch.project(left_sk_pt)[0]
+    bottom_proj = sketch.project(bottom_sk_pt)[0]
+
+    c = center_proj.geometry
+    b = bottom_proj.geometry
+
+    lines = sketch.sketchCurves.sketchLines
+    drop_line = lines.addByTwoPoints(center_proj, bottom_proj)
+    drop_line.isConstruction = True
+
+    dx = b.x - c.x
+    dy = b.y - c.y
+    length = max((dx*dx + dy*dy) ** 0.5, 1e-6)
+    ux, uy = dx / length, dy / length
+    px, py = -uy, ux
+    half_w = width_cm / 2.0
+
+    drop_pt = adsk.core.Point3D.create(c.x + ux * drop_cm, c.y + uy * drop_cm, c.z)
+    drop_sk = sketch.sketchPoints.add(drop_pt)
+
+    top_left  = adsk.core.Point3D.create(drop_pt.x + px * half_w, drop_pt.y + py * half_w, drop_pt.z)
+    top_right = adsk.core.Point3D.create(drop_pt.x - px * half_w, drop_pt.y - py * half_w, drop_pt.z)
+    bot_left  = adsk.core.Point3D.create(top_left.x + ux * height_cm, top_left.y + uy * height_cm, top_left.z)
+    bot_right = adsk.core.Point3D.create(top_right.x + ux * height_cm, top_right.y + uy * height_cm, top_right.z)
+
+    top_edge   = lines.addByTwoPoints(top_left, top_right)
+    right_edge = lines.addByTwoPoints(top_right, bot_right)
+    bot_edge   = lines.addByTwoPoints(bot_right, bot_left)
+    left_edge  = lines.addByTwoPoints(bot_left, top_left)
+
+    to_left = lines.addByTwoPoints(center_proj, left_proj)
+    to_left.isConstruction = True
+
+    constraints = sketch.geometricConstraints
+    constraints.addParallel(top_edge, bot_edge)
+    constraints.addPerpendicular(top_edge, drop_line)
+    constraints.addPerpendicular(left_edge, top_edge)
+    constraints.addPerpendicular(right_edge, top_edge)
+    constraints.addCoincident(top_edge.startSketchPoint, left_edge.endSketchPoint)
+    constraints.addCoincident(top_edge.endSketchPoint, right_edge.startSketchPoint)
+    constraints.addCoincident(bot_edge.startSketchPoint, right_edge.endSketchPoint)
+    constraints.addCoincident(bot_edge.endSketchPoint, left_edge.startSketchPoint)
+    constraints.addCoincident(drop_sk, drop_line)
+    constraints.addMidPoint(drop_sk, top_edge)
+
+    dims = sketch.sketchDimensions
+
+    def try_add_distance(pt1, pt2, text_offset, value_cm):
+        for attempt in range(2):
+            offset = text_offset if attempt == 0 else adsk.core.Point3D.create(
+                text_offset.x + 0.5, text_offset.y + 0.5, text_offset.z)
+            try:
+                dim = dims.addDistanceDimension(
+                    pt1, pt2,
+                    adsk.fusion.DimensionOrientations.AlignedDimensionOrientation,
+                    offset)
+                if dim and dim.parameter:
+                    dim.parameter.value = value_cm
+                    return True
+            except:
+                pass
+        return False
+
+    try_add_distance(
+        center_proj, drop_sk,
+        adsk.core.Point3D.create(c.x + ux * drop_cm * 0.5 + px * 0.4,
+                                 c.y + uy * drop_cm * 0.5 + py * 0.4, c.z),
+        drop_cm)
+    try_add_distance(
+        top_edge.startSketchPoint, top_edge.endSketchPoint,
+        adsk.core.Point3D.create(drop_pt.x - ux * 0.4, drop_pt.y - uy * 0.4, drop_pt.z),
+        width_cm)
+    try_add_distance(
+        left_edge.startSketchPoint, left_edge.endSketchPoint,
+        adsk.core.Point3D.create(top_left.x + px * 0.5, top_left.y + py * 0.5, top_left.z),
+        height_cm)
+
+    return sketch
+
+
+def create_upright_sketch(plane, center_sk_pt, left_sk_pt, right_sk_pt, bottom_sk_pt, component, sketch_name):
+    sketch = component.sketches.add(plane)
+    sketch.name = sketch_name
+
+    center_proj = sketch.project(center_sk_pt)[0]
+    left_proj   = sketch.project(left_sk_pt)[0]
+    right_proj  = sketch.project(right_sk_pt)[0]
+    bottom_proj = sketch.project(bottom_sk_pt)[0]
+
+    lines = sketch.sketchCurves.sketchLines
+    constraints = sketch.geometricConstraints
+    dims = sketch.sketchDimensions
+
+    # Construction lines from Center
+    to_left   = lines.addByTwoPoints(center_proj, left_proj)
+    to_right  = lines.addByTwoPoints(center_proj, right_proj)
+    to_bottom = lines.addByTwoPoints(center_proj, bottom_proj)
+
+    to_left.isConstruction = True
+    to_right.isConstruction = True
+    to_bottom.isConstruction = True
+
+    # 4 mm diameter circles at Left and Right
+    radius_cm = 2.0 / 10.0
+    circle_left  = sketch.sketchCurves.sketchCircles.addByCenterRadius(left_proj, radius_cm)
+    circle_right = sketch.sketchCurves.sketchCircles.addByCenterRadius(right_proj, radius_cm)
+
+    try:
+        dim_left = dims.addDiameterDimension(
+            circle_left,
+            adsk.core.Point3D.create(left_proj.geometry.x + 0.5, left_proj.geometry.y + 0.5, left_proj.geometry.z))
+        if dim_left and dim_left.parameter:
+            dim_left.parameter.value = 0.4
+    except:
+        pass
+
+    try:
+        dim_right = dims.addDiameterDimension(
+            circle_right,
+            adsk.core.Point3D.create(right_proj.geometry.x + 0.5, right_proj.geometry.y + 0.5, right_proj.geometry.z))
+        if dim_right and dim_right.parameter:
+            dim_right.parameter.value = 0.4
+    except:
+        pass
+
+    # Point 8.2 mm below Center, on the Center-Bottom construction line
+    offset_cm = 8.2 / 10.0
+    dx = bottom_proj.geometry.x - center_proj.geometry.x
+    dy = bottom_proj.geometry.y - center_proj.geometry.y
+    length = max((dx*dx + dy*dy) ** 0.5, 1e-6)
+    ux, uy = dx / length, dy / length
+
+    below_pt = sketch.sketchPoints.add(
+        adsk.core.Point3D.create(center_proj.geometry.x + ux * offset_cm,
+                                 center_proj.geometry.y + uy * offset_cm,
+                                 center_proj.geometry.z))
+
+    try:
+        constraints.addCoincident(below_pt, to_bottom)
+    except:
+        pass
+
+    try:
+        dim_below = dims.addDistanceDimension(
+            center_proj, below_pt,
+            adsk.fusion.DimensionOrientations.AlignedDimensionOrientation,
+            adsk.core.Point3D.create(below_pt.geometry.x + 0.3, below_pt.geometry.y + 0.3, below_pt.geometry.z))
+        if dim_below and dim_below.parameter:
+            dim_below.parameter.value = offset_cm
+    except:
+        pass
+
+    # Blue lines from the below point to Left and Right
+    blue_left  = lines.addByTwoPoints(below_pt, left_proj)
+    blue_right = lines.addByTwoPoints(below_pt, right_proj)
+
+    # Shared start point further toward Bottom
+    shared_start = sketch.sketchPoints.add(
+        adsk.core.Point3D.create(center_proj.geometry.x + ux * (offset_cm + 0.25),
+                                 center_proj.geometry.y + uy * (offset_cm + 0.25),
+                                 center_proj.geometry.z))
+    try:
+        constraints.addCoincident(shared_start, to_bottom)
+    except:
+        pass
+
+    # Left parallel
+    left_par_end = sketch.sketchPoints.add(
+        adsk.core.Point3D.create(left_proj.geometry.x - 0.15,
+                                 left_proj.geometry.y - 0.15,
+                                 left_proj.geometry.z))
+    left_parallel = lines.addByTwoPoints(shared_start, left_par_end)
+
+    try:
+        constraints.addParallel(blue_left, left_parallel)
+    except:
+        pass
+    try:
+        constraints.addCoincident(left_parallel.endSketchPoint, circle_left)
+    except:
+        pass
+
+    # Right parallel
+    right_par_end = sketch.sketchPoints.add(
+        adsk.core.Point3D.create(right_proj.geometry.x + 0.15,
+                                 right_proj.geometry.y - 0.15,
+                                 right_proj.geometry.z))
+    right_parallel = lines.addByTwoPoints(shared_start, right_par_end)
+
+    try:
+        constraints.addParallel(blue_right, right_parallel)
+    except:
+        pass
+    try:
+        constraints.addCoincident(right_parallel.endSketchPoint, circle_right)
+    except:
+        pass
+
+    # Equal length
+    try:
+        constraints.addEqual(left_parallel, right_parallel)
+    except:
+        pass
+
+    # Tangent on left
+    try:
+        constraints.addTangent(left_parallel, circle_left)
+    except:
+        pass
+
+    return sketch
+
+
+def sweep_with_single_curves(profile_sketch, center_seg_sketch, bottom_seg_sketch, component):
+    profile = None
+    for prof in profile_sketch.profiles:
+        profile = prof
+        break
+    if not profile:
+        return None
+
+    path_curves = adsk.core.ObjectCollection.create()
+    for spline in center_seg_sketch.sketchCurves.sketchFittedSplines:
+        path_curves.add(spline)
+    if path_curves.count == 0:
+        return None
+    path = component.features.createPath(path_curves, False)
+
+    rail_curves = adsk.core.ObjectCollection.create()
+    for spline in bottom_seg_sketch.sketchCurves.sketchFittedSplines:
+        rail_curves.add(spline)
+    if rail_curves.count == 0:
+        return None
+    guide_rail = component.features.createPath(rail_curves, False)
+
+    sweeps = component.features.sweepFeatures
+    try:
+        sweep_input = sweeps.createInput(profile, path,
+                                         adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
+        sweep_input.guideRail = guide_rail
+        sweep_input.profileScaling = adsk.fusion.SweepProfileScalingOptions.SweepProfileScaleOption
+        return sweeps.add(sweep_input)
+    except:
+        return None
+
+
+def build_segments_and_planes(trackComp, center_pts, left_pts, right_pts, bottom_pts, progress, app):
+    min_len = min(len(center_pts), len(left_pts), len(right_pts), len(bottom_pts))
+    section_indices = list(range(0, min_len, CHUNK_SIZE))
+    if section_indices and section_indices[-1] != min_len - 1:
+        section_indices.append(min_len - 1)
+
+    num_segments = max(1, len(section_indices) - 1)
+    pad = 3 if num_segments >= 100 else 2
+
+    planes = []
+    progress.show('Building Segments', 'Creating segment sketches and planes...', 0, num_segments)
+
+    for i in range(num_segments):
+        adsk.doEvents()
+        if progress.wasCancelled:
+            break
+
+        start = section_indices[i]
+        end = section_indices[i + 1] + 1 if i + 1 < len(section_indices) else min_len
+        if end > min_len:
+            end = min_len
+
+        num = str(i + 1).zfill(pad)
+
+        c_pts = center_pts[start:end]
+        l_pts = left_pts[start:end]
+        r_pts = right_pts[start:end]
+        b_pts = bottom_pts[start:end]
+
+        center_sk = create_single_spline_sketch(trackComp, c_pts, f'Center{num}')
+        left_sk   = create_single_spline_sketch(trackComp, l_pts, f'Left{num}')
+        create_single_spline_sketch(trackComp, r_pts, f'Right{num}')
+        bottom_sk = create_single_spline_sketch(trackComp, b_pts, f'Bottom{num}')
+
+        if center_sk and left_sk and bottom_sk:
+            try:
+                c_pt = center_sk.sketchCurves.sketchFittedSplines.item(0).fitPoints.item(0)
+                l_pt = left_sk.sketchCurves.sketchFittedSplines.item(0).fitPoints.item(0)
+                b_pt = bottom_sk.sketchCurves.sketchFittedSplines.item(0).fitPoints.item(0)
+
+                planeInput = trackComp.constructionPlanes.createInput()
+                planeInput.setByThreePoints(l_pt, c_pt, b_pt)
+                plane = trackComp.constructionPlanes.add(planeInput)
+                plane.name = f'TrackSection{num}'
+                planes.append(plane)
+            except:
+                pass
+
+        progress.progressValue = i + 1
+        progress.message = f'Segment {num}'
+        app.activeViewport.fit()
+
+    return section_indices, pad, planes
+
+
+def run(context):
+    ui = None
+    try:
+        app = adsk.core.Application.get()
+        ui = app.userInterface
+        design = adsk.fusion.Design.cast(app.activeProduct)
+        title = 'Roller Coaster Track Builder'
+
+        if not design:
+            ui.messageBox('The DESIGN workspace must be active.', title)
+            return
+
+        # ---------- UPRIGHTS ----------
+        if START_AT_UPRIGHTS:
+            trackComp = find_track_component(design)
+            if not trackComp:
+                ui.messageBox('MyTrack not found.', title)
+                return
+
+            # Clean up old upright sketches, planes, and extrusions
+            for sk in list(trackComp.sketches):
+                if sk.name.startswith('Upright') and '_Profile' in sk.name:
+                    sk.deleteMe()
+            for pl in list(trackComp.constructionPlanes):
+                if pl.name.startswith('UprightPlane'):
+                    pl.deleteMe()
+            # Optional: remove previous upright extrusions if you re-run
+            for ext in list(trackComp.features.extrudeFeatures):
+                if ext.name.startswith('Upright'):
+                    ext.deleteMe()
+
+            planes = sorted([p for p in trackComp.constructionPlanes if p.name.startswith('TrackSection')],
+                            key=lambda p: p.name)
+
+            progress = ui.createProgressDialog()
+            progress.isCancelButtonShown = True
+            progress.show('Uprights', 'Creating upright sketches and extrusions...', 0, len(planes))
+
+            created = 0
+            pad = 3 if len(planes) >= 100 else 2
+            thickness_cm = mm_to_cm(UPRIGHT_THICKNESS_MM)
+
+            for i, plane in enumerate(planes):
+                adsk.doEvents()
+                if progress.wasCancelled:
+                    break
+
+                num = str(i + 1).zfill(pad)
+                progress.message = f'Segment {num}'
+
+                center_seg = next((s for s in trackComp.sketches if s.name == f'Center{num}'), None)
+                left_seg   = next((s for s in trackComp.sketches if s.name == f'Left{num}'), None)
+                right_seg  = next((s for s in trackComp.sketches if s.name == f'Right{num}'), None)
+                bottom_seg = next((s for s in trackComp.sketches if s.name == f'Bottom{num}'), None)
+
+                if not (center_seg and left_seg and right_seg and bottom_seg):
+                    continue
+
+                c_pts = center_seg.sketchCurves.sketchFittedSplines.item(0).fitPoints
+                l_pts = left_seg.sketchCurves.sketchFittedSplines.item(0).fitPoints
+                r_pts = right_seg.sketchCurves.sketchFittedSplines.item(0).fitPoints
+                b_pts = bottom_seg.sketchCurves.sketchFittedSplines.item(0).fitPoints
+
+                point_count = min(c_pts.count, l_pts.count, r_pts.count, b_pts.count)
+                if point_count < 2:
+                    continue
+
+                step = max(1, point_count // UPRIGHTS_PER_SEGMENT)
+                stations = list(range(0, point_count, step))[:UPRIGHTS_PER_SEGMENT]
+
+                for station_idx, pt_idx in enumerate(stations):
+                    adsk.doEvents()
+                    if progress.wasCancelled:
+                        break
+
+                    upright_num = f'{num}_{station_idx + 1}'
+
+                    # Create a plane at this station
+                    try:
+                        planeInput = trackComp.constructionPlanes.createInput()
+                        planeInput.setByThreePoints(
+                            l_pts.item(pt_idx),
+                            c_pts.item(pt_idx),
+                            b_pts.item(pt_idx))
+                        station_plane = trackComp.constructionPlanes.add(planeInput)
+                        station_plane.name = f'UprightPlane{upright_num}'
+                    except:
+                        continue
+
+                    try:
+                        upright_sketch = create_upright_sketch(
+                            station_plane,
+                            c_pts.item(pt_idx),
+                            l_pts.item(pt_idx),
+                            r_pts.item(pt_idx),
+                            b_pts.item(pt_idx),
+                            trackComp,
+                            f'Upright{upright_num}_Profile')
+
+                        # Extrude 5 mm
+                        if upright_sketch and upright_sketch.profiles.count > 0:
+                            extrudes = trackComp.features.extrudeFeatures
+                            for prof in upright_sketch.profiles:
+                                try:
+                                    extrude_input = extrudes.createInput(
+                                        prof,
+                                        adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
+                                    distance = adsk.core.ValueInput.createByReal(thickness_cm)
+                                    extrude_input.setDistanceExtent(False, distance)
+                                    ext = extrudes.add(extrude_input)
+                                    if ext:
+                                        ext.name = f'Upright{upright_num}_Extrude'
+                                except:
+                                    pass
+
+                        created += 1
+                    except:
+                        pass
+
+                progress.progressValue = i + 1
+
+            progress.hide()
+            ui.messageBox(f'Created {created} uprights, each extruded {UPRIGHT_THICKNESS_MM} mm.', title)
+            return
+
+        if START_AT_PROFILE:
+            ui.messageBox('START_AT_PROFILE is set but upright mode is preferred for now.', title)
+            return
+
+        # First-run path
+        dlg = ui.createFileDialog()
+        dlg.title = 'Select any CSV from the track folder'
+        dlg.filter = 'Comma Separated Values (*.csv);;All Files (*.*)'
+        if dlg.showOpen() != adsk.core.DialogResults.DialogOK:
+            return
+
+        folder = os.path.dirname(dlg.filename)
+        found = {f.lower(): os.path.join(folder, f) for f in os.listdir(folder) if f.lower() in REQUIRED_FILES}
+        missing = [n for n in REQUIRED_FILES if n not in found]
+        if missing:
+            ui.messageBox('Missing:\n' + '\n'.join(missing), title)
+            return
+
+        center_pts = load_points(found['center.csv'])
+        left_pts   = load_points(found['left.csv'])
+        right_pts  = load_points(found['right.csv'])
+        bottom_pts = load_points(found['bottom.csv'])
+
+        root = design.rootComponent
+        transform = adsk.core.Matrix3D.create()
+        occ = root.occurrences.addNewComponent(transform)
+        trackComp = occ.component
+        trackComp.name = COMPONENT_NAME
+
+        progress = ui.createProgressDialog()
+        progress.isCancelButtonShown = True
+
+        section_indices, pad, planes = build_segments_and_planes(
+            trackComp, center_pts, left_pts, right_pts, bottom_pts, progress, app)
+
+        progress.hide()
+
+        if STOP_BEFORE_PROFILE:
+            ui.messageBox(
+                f'Created "{COMPONENT_NAME}" with {len(planes)} planes.\n'
+                f'Save, then set START_AT_UPRIGHTS=True.',
+                title)
+            return
+
+        ui.messageBox('Done.', title)
+
+    except:
+        if ui:
+            ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
