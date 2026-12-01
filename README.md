@@ -2,6 +2,16 @@
 
 Imports a NoLimits 2 CSV file into Autodesk Fusion as a 3D model. If you don't have the Pro version of NoLimits 2, you can export your LWO and convert to CSV at https://nl2csv.traincarts.net/.
 
+## IMPORTANT 
+
+> [!IMPORTANT]
+> As of Dec 1, 2026 this project is still under development. Currently it will:
+> * Prompt for CSV file
+> * Create splines for Left, Right, Bottom and Guide Rails
+> * Create construction planes at each section.
+> * Create a profile on the first plane with a circle and some construction geometry.
+
+
 ## Prerequisites
 
 * [NoLimits 2](https://store.steampowered.com/app/301320/NoLimits_2_Roller_Coaster_Simulation/) 
